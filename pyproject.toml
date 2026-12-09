@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safeguarded-sdp"
+version = "1.0.0"
+description = "Safeguarded Hamiltonian Updates for semidefinite programming: code and data for the paper's experiments"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Enrico Zanoni" }, { name = "Rafael A. Macedo" }, { name = "Daniel Stilck França" }]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "scipy>=1.10"]
+
+[project.optional-dependencies]
+# experiments, figures and notebooks (yfinance only downloads the portfolio returns)
+benchmark = ["pandas>=2.0", "matplotlib>=3.7", "cvxpy>=1.4", "clarabel>=0.7", "yfinance"]
+dev = ["pytest", "jupyter"]
+
+[tool.setuptools]
+packages = ["safeguarded_sdp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

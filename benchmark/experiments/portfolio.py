@@ -8,6 +8,7 @@ D = 5n+3, m = 2n^2+5n+2 dense constraints), and the minimal cost mu* is found by
 search over the cost threshold mu. Each query is decided by safeguarded L-BFGS on the
 package's general GibbsDualObjective.
 
+One trace bound R_tr (lift.trace_bound_R) normalises every query of a search.
 Calibration: with the sensitivity constant
     Gamma_port = beta_obj + sum_j |y_j*| beta_j
 (y* the equality-row dual multipliers of the lifted SDP, beta the row normalisations),
@@ -31,11 +32,13 @@ import numpy as np
 
 import common
 import solvers
-from lift import build_lifted_sdp
+from lift import build_lifted_sdp, trace_bound_R
 from portfolio_instances import (load_returns_csv, make_instance, portfolio_objective,
                                  solve_portfolio_reference)
 
-from gibbs_dual import GibbsDualObjective  # noqa: E402  (safeguarded_sdp, put on sys.path by solvers)
+from safeguarded_sdp import search
+from safeguarded_sdp.calibration import calibrate_portfolio, gamma_port as _gamma_port
+from safeguarded_sdp.gibbs_dual import GibbsDualObjective
 
 RETURNS = os.path.join(common.DATA, "portfolio", "returns_liquid_us.csv")
 EXTRA_FIELDS = ["n", "seed", "T", "D", "m_constraints", "R_tr", "gamma_port",
@@ -49,16 +52,21 @@ def searches(args):
         for seed in common.int_list(args.seeds):
             inst = {"n": n, "seed": seed, "T": 2 * n}
             out.append({"key": f"clarabel|n={n}|seed={seed}", "solver": "clarabel", "eps": "",
-                        "instance": inst, "cost": float(n) ** 6})
+                        "instance": inst})
             lift, y = lifted_sdp_ipm(instance_of({"instance": inst}))[3:]
             scale = 2.0 * lift.R * gamma_port(lift, y)              # eta = eps / scale
             for eps in common.eps_list(args.eps):
                 if eps / scale < args.min_eta:
                     continue
                 out.append({"key": common.search_key(args.solver, f"n={n}|seed={seed}", eps),
-                            "solver": args.solver, "eps": eps, "instance": inst,
-                            "cost": float(n) ** 6 * eps ** -0.6})
+                            "solver": args.solver, "eps": eps, "instance": inst})
     return out
+
+
+def search_trace_bound(inst):
+    """One trace bound R_tr for the whole search: valid for every threshold up to the
+    initial upper end mu_hi = cost of the reference portfolio w_bar (see run_ours)."""
+    return trace_bound_R(inst, mu_hi=float(portfolio_objective(inst, inst.w_bar)))
 
 
 def instance_of(spec):
@@ -71,7 +79,7 @@ def lifted_sdp_ipm(inst):
     with y[i] = |dual multiplier| of equality row i (indexed like lift.names)."""
     import cvxpy as cp
 
-    lift = build_lifted_sdp(inst, mu=0.0)
+    lift = build_lifted_sdp(inst, mu=0.0, R=search_trace_bound(inst))
     Y = cp.Variable((lift.D, lift.D), symmetric=True)
     rows = [i for i in range(lift.socp.K)] + [i for i, n in enumerate(lift.names) if n.startswith("risk_")]
     eq = {i: cp.sum(cp.multiply(lift.raw_matrices[i], Y)) == lift.raw_targets[i] for i in rows}
@@ -90,7 +98,8 @@ def lifted_sdp_ipm(inst):
 def gamma_port(lift, y):
     """Gamma_port = beta_obj + sum_j |y_j*| beta_j, with beta the lift's row normalisation."""
     beta = lift.scales
-    return float(beta[lift.names.index("objective_threshold")] + sum(v * beta[i] for i, v in y.items()))
+    rows = list(y)
+    return _gamma_port(beta[lift.names.index("objective_threshold")], [y[i] for i in rows], beta[rows])
 
 
 def run_search(spec, log=None):
@@ -101,29 +110,28 @@ def run_ours(spec, log=None):
     inst = instance_of(spec)
     eps = spec["eps"]
     y = lifted_sdp_ipm(inst)[4]
+    R = search_trace_bound(inst)                            # one R_tr for every query
     dims = {}
 
+    lift0 = build_lifted_sdp(inst, mu=0.0, R=R)
+    gamma = gamma_port(lift0, y)                            # independent of mu
+    _, eta = calibrate_portfolio(eps, R, gamma)
+    dims.update(D=lift0.D, m_constraints=lift0.d, R_tr=R, gamma_port=gamma)
+
     def query(mu):
-        lift = build_lifted_sdp(inst, mu=mu)
-        gamma = gamma_port(lift, y)
-        eta = eps / (2.0 * lift.R * gamma)
-        dims.update(D=lift.D, m_constraints=lift.d, R_tr=lift.R, gamma_port=gamma)
-        rec = solvers.safeguarded_lbfgs(GibbsDualObjective(list(lift.observables), lift.targets), eta)
-        rec["query_eps"] = eta
-        return rec
+        lift = build_lifted_sdp(inst, mu=mu, R=R)
+        return solvers.safeguarded_lbfgs(GibbsDualObjective(lift.observables, lift.targets), eta)
 
     hi = float(portfolio_objective(inst, inst.w_bar))       # cost of a feasible portfolio
     lo = float(-np.max(inst.u_hat)) - 1.0                   # below any achievable cost
-    records = []
+    queries, line = [], solvers.logger(log)
     for _ in range(MAX_EXPAND):                             # make sure lo really is infeasible
-        records.append(solvers.timed_query(query, lo, lo, hi, "expand", log, len(records) + 1))
-        if not records[-1]["feasible"]:
+        if not search.run_query(query, lo, lo, hi, "expand", queries, line).feasible:
             break
         hi, lo = lo, lo - 2.0 * (hi - lo)
-    lo, hi, records = solvers.binary_search(query, lo, hi, eps / 2.0, feasible_moves="hi", log=log,
-                                            records=records)
-    return {"lo": lo, "hi": hi, "records": records, "instance": dims,
-            "extra": {"mu_star": hi, "cert_lo": lo, "cert_hi": hi + eps / 2.0}}
+    res = search.min_threshold_search(query, lo, hi, eps, eta, queries=queries, log=line)
+    return {"lo": res.lo, "hi": res.hi, "records": solvers.records(res.queries, eta), "instance": dims,
+            "extra": {"mu_star": res.hi, "cert_lo": res.interval[0], "cert_hi": res.interval[1]}}
 
 
 def run_reference(spec):

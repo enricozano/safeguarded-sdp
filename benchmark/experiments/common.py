@@ -24,11 +24,12 @@ RESULTS = os.path.join(BENCHMARK, "results")
 
 SUMMARY_FIELDS = ["experiment", "run_id", "job_key", "solver", "eps", "status", "n_queries",
                   "n_uncertified_queries", "lo", "hi", "estimate", "n_oracle", "n_iter",
-                  "n_prop_attempts", "n_prop_accepted", "n_fallback", "wall_s", "error"]
+                  "n_updates", "n_prop_attempts", "n_prop_accepted", "n_fallback", "n_hessians",
+                  "wall_s", "error"]
 QUERY_FIELDS = ["experiment", "run_id", "job_key", "solver", "eps", "q", "phase", "mu",
                 "lo_before", "hi_before", "query_eps", "verdict", "feasible", "reason",
-                "n_oracle", "n_iter", "n_prop_attempts", "n_prop_accepted", "n_fallback",
-                "f_min", "grad_inf", "U_final", "ham_op_norm", "hu_overshoots", "wall_s"]
+                "n_oracle", "n_iter", "n_updates", "n_prop_attempts", "n_prop_accepted",
+                "n_fallback", "n_hessians", "grad_inf", "U_final", "lam_l1", "hu_overshoots", "wall_s"]
 
 
 def int_list(spec):
@@ -77,6 +78,9 @@ def execute(experiment, spec, run_search, log=None):
 
 def write_rows(path, fields, rows):
     new = not os.path.exists(path)
+    if not new:                       # append in the file's own column order
+        with open(path, newline="") as fh:
+            fields = next(csv.reader(fh), fields)
     with open(path, "a", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
         if new:

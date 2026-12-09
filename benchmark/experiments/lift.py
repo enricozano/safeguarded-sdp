@@ -61,15 +61,20 @@ def _positions(n: int, m: int) -> dict[str, object]:
             "u": 3 * n + m + 1, "tr": 3 * n + m + 2}
 
 
-def trace_bound_R(instance: PortfolioInstance, mu: float) -> float:
-    """An a-priori upper bound on Tr(Y), used to normalise Y into a density matrix."""
+def trace_bound_R(instance: PortfolioInstance, mu_hi: float) -> float:
+    """One a-priori trace bound R_tr, valid for every threshold mu <= mu_hi of a search
+    (the common trace bound of the paper's portfolio embedding):
+
+        R_tr = 1 + 2 ||zeta||_1 + (T+1) L_M + max(0, mu_hi + max_i u_hat_i),
+
+    with L_M = max_i ||M e_i||_2. A feasible witness has Tr(W) = 1, Tr(U) + Tr(L) =
+    2 ||zeta||_1, Tr(Y) = (T+1) t with t = ||Mw||_2 <= L_M, and objective slack
+    s_mu = mu + u_hat.w - q t <= mu_hi + max_i u_hat_i."""
     n, m = instance.n, instance.m
     fixed_scalar_trace = 1.0 + 2.0 * float(np.sum(instance.zeta))
-    risk_t_bound = max(float(np.linalg.norm(instance.M[:, i])) for i in range(n))
-    risk_trace_bound = (m + 1) * risk_t_bound
-    objective_slack_bound = (abs(float(mu)) + float(np.linalg.norm(instance.u_hat, ord=np.inf))
-                            + instance.q * risk_t_bound)
-    return fixed_scalar_trace + risk_trace_bound + objective_slack_bound + 1.0
+    L_M = max(float(np.linalg.norm(instance.M[:, i])) for i in range(n))
+    s_mu_max = max(0.0, float(mu_hi) + float(np.max(instance.u_hat)))
+    return fixed_scalar_trace + (m + 1) * L_M + s_mu_max
 
 
 def _readout_matrices(instance: PortfolioInstance, positions: dict[str, object]) -> list[np.ndarray]:
@@ -87,14 +92,15 @@ def _readout_matrices(instance: PortfolioInstance, positions: dict[str, object])
     return mats
 
 
-def build_lifted_sdp(instance: PortfolioInstance, *, mu: float,
+def build_lifted_sdp(instance: PortfolioInstance, *, mu: float, R: float,
                      include_offdiag: bool = True) -> LiftedSDP:
-    """Build the exact SOCP-to-SDP feasibility problem at objective threshold `mu`."""
+    """Build the exact SOCP-to-SDP feasibility problem at objective threshold `mu`,
+    normalised by the trace bound `R` (one value for the whole search, trace_bound_R)."""
     socp = build_socp_matrices(instance)
     n, m = instance.n, instance.m
     D = 3 * n + m + 3
     positions = _positions(n, m)
-    R = trace_bound_R(instance, mu)
+    R = float(R)
     readouts = _readout_matrices(instance, positions)
     u_mat = _sym_entry(D, int(positions["u"]), int(positions["u"]))
 
@@ -135,10 +141,13 @@ def build_lifted_sdp(instance: PortfolioInstance, *, mu: float,
     observables = np.empty_like(raw_stack)
     scaled_targets = np.empty_like(density_targets)
     for i, mat in enumerate(raw_stack):
-        scale = max(float(np.linalg.norm(mat, ord=2)), abs(float(density_targets[i])), 1.0)
+        scale = max(float(np.linalg.norm(mat, ord=2)), 1.0)    # beta_j = max{1, ||B_j||_op}
         scales[i] = scale
         observables[i] = mat / scale
         scaled_targets[i] = density_targets[i] / scale
+
+    if np.max(np.abs(scaled_targets)) > 1.0:
+        raise ValueError(f"|b_j| > 1 at mu={mu}: the trace bound R={R} is too small")
 
     return LiftedSDP(observables=observables, targets=scaled_targets, raw_matrices=raw_stack,
                      raw_targets=raw_targets, scales=scales, names=tuple(names), R=R, D=D,

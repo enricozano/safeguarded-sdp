@@ -1,176 +1,239 @@
 """
-Pluggable proposal rules A(lambda) for wrapper.decide_feasibility: an
-arbitrary resource-admissible candidate, checked via the wrapper's own
-acceptance test -- the wrapper never has to trust the proposal rule's own
-convergence theory.
+Proposal rules A(lambda) for safeguard.decide_feasibility.
 
-Rules are ordinary Python classes deriving from the abstract base class
-`Proposal` below (Python doesn't need an abstract class for duck-typed
-interfaces like this one -- `wrapper.decide_feasibility` only ever calls
-methods by name -- but subclassing `Proposal` gets you an explicit contract,
-`isinstance` checks, and a `TypeError` at construction time if a required
-method is missing, which is closer to the C++-style abstract-base-class
-habit than pure duck typing).
+A rule only proposes; the safeguard decides. It never has to be trusted: every candidate
+is tested against the certified objective bound, and a rejected candidate switches the
+run to Hamiltonian Updates for good.
 
-Two concrete rules are implemented: `ScipyLBFGSProposal` (an L-BFGS
-proposal delegating the quasi-Newton direction and line search to
-`scipy.optimize.minimize`) and `NoProposal` (never propose: the wrapper then
-runs its certified Hamiltonian Update fallback only). Any other proposal rule
-(Newton, a problem-specific heuristic, ...) just needs to subclass `Proposal`
-and implement `propose`.
+To write a new rule, subclass `Proposal` and implement `propose`:
 
-Interface every `Proposal` subclass must expose:
+    reset(problem, eps)
+        Called once at the start of every feasibility query (clears all state).
+    propose(lam, f, g, oracle) -> (lam', f', g') or None
+        One candidate from the current iterate (lam, F_hat(lam), g_hat(lam)). Every
+        Gibbs-dual evaluation goes through `oracle(x) -> (F_hat, g_hat)`, so it is
+        counted, stays inside the proposal domain, and can end the query with a
+        certificate. Return a point that was evaluated with `oracle`, together with its
+        (F_hat, g_hat), or None when there is no candidate.
+    accepted(lam, g, lam', g')
+        Called when the candidate was accepted (e.g. to update a curvature model).
+    n_updates
+        Parameter updates made by the last propose() call (default 1).
 
-    reset()
-        Clear all internal optimizer state (secant-pair history, or
-        whatever else the rule tracks). Called once by
-        wrapper.decide_feasibility at the start of every call.
-        Default: no-op.
+Rules:
+    GradientDescentProposal   gradient step with backtracking
+    NesterovProposal          accelerated gradient with backtracking and adaptive restart
+    NewtonProposal            damped Newton (exact Kubo-Mori Hessian, Armijo line search)
+    ClippedNewtonProposal     the radius-one clipped Newton rule of the paper's introductory
+                              example and of its needle / elliptope comparisons
+    ScipyLBFGSProposal        the L-BFGS rule of the paper's numerical experiments: one
+                              complete SciPy L-BFGS-B run per proposal
+HU updates only: pass proposal=None to the safeguard.
 
-    can_propose() -> bool
-        False only for NoProposal: the wrapper then never calls
-        propose/on_accept/on_reject for this object and always goes
-        straight to the fallback step. Default: True.
-
-    propose(lam, f, g, evaluate) -> (lam_trial, f_trial, g_trial)
-        Attempt ONE candidate from the current certified iterate (lam, f, g).
-        `evaluate` is the wrapper's own oracle-call closure: every oracle
-        touch (including line-search probes) must go through it so they are
-        counted in n_gibbs and so infeasibility is detected correctly.
-        Abstract: every subclass must implement this.
-
-    on_accept(lam_old, g_old, lam_new, g_new)
-        Called exactly when a proposed candidate is accepted, so the
-        proposal can update its own state (e.g. L-BFGS secant pairs).
-        Default: no-op.
-
-    on_reject()
-        Called when a proposed candidate is rejected. Default: no-op.
-
-    on_fallback(lam_old, g_old, lam_new, g_new)
-        Called after every fallback step, so state that should track the
-        realized trajectory (e.g. the
-        L-BFGS secant history) stays consistent even when a step came from
-        the fixed fallback rule rather than from propose(). Default: no-op.
+The safeguard accepts a candidate only if F_hat(lambda') + tau <= U, so a rule should
+propose non-increasing points; the momentum rules below fall back to a gradient step
+whenever their extrapolation would increase F_hat.
 """
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 
 import numpy as np
 
 
 class Proposal(ABC):
-    """Abstract base class for proposal rules A(lambda). See the module
-    docstring for the full interface contract. Every method except
-    `propose` has a sensible no-op/True default, so a minimal concrete
-    subclass only needs to implement `propose`."""
+    n_updates = 1
 
-    def reset(self):
-        pass
-
-    def can_propose(self) -> bool:
-        return True
+    def reset(self, problem, eps: float) -> None:
+        self.problem = problem
+        self.eps = eps
+        self.tau = eps / 16.0
 
     @abstractmethod
-    def propose(self, lam, f, g, evaluate):
-        """Attempt ONE candidate from (lam, f, g); return (lam_trial,
-        f_trial, g_trial). Must route every oracle touch through
-        `evaluate`."""
-        raise NotImplementedError
+    def propose(self, lam, f, g, oracle):
+        ...
 
-    def on_accept(self, lam_old, g_old, lam_new, g_new):
+    def accepted(self, lam, g, lam_new, g_new) -> None:
         pass
 
-    def on_reject(self):
-        pass
 
-    def on_fallback(self, lam_old, g_old, lam_new, g_new):
-        pass
+def backtracking(lam, f, d, slope, oracle, t=1.0, c1=1e-4, shrink=0.5, max_probes=30):
+    """Bounded Armijo search along d on absolute objective estimates:
+    the first t in t, t*shrink, ... with F_hat(lam + t d) <= f + c1 t slope (slope < 0) and
+    F_hat(lam + t d) < f. Returns (t, x, F_hat(x), g_hat(x)), or None if no probe decreased
+    F_hat at all; if some probes decreased it but none passed the test, the lowest one is
+    returned. The strict decrease matters when the predicted decrease t*slope falls below
+    the rounding error of F_hat (large ||lambda||): the Armijo test alone then accepts a
+    step that changes nothing, and the safeguard would accept it again and again."""
+    best = None
+    for _ in range(max_probes):
+        x = lam + t * d
+        fx, gx = oracle(x)
+        if fx < f and fx <= f + c1 * t * slope:
+            return t, x, fx, gx
+        if fx < f and (best is None or fx < best[2]):
+            best = (t, x, fx, gx)
+        t *= shrink
+    return best
+
+
+def newton_direction(H, g, rcond, floor=False):
+    """d = -H^+ g with the pseudo-inverse of H (eigenvalues below rcond * max dropped), or -g
+    if that is not a descent direction. With floor=True those eigenvalues are raised to
+    rcond * max instead of dropped: nearly flat directions of F_b (e.g. the one leading to a
+    certificate of infeasibility just past the optimum) then get long steps instead of none."""
+    evals, vecs = np.linalg.eigh(H)
+    cut = max(rcond * max(float(evals[-1]), 0.0), np.finfo(float).tiny)
+    if floor:
+        d = -vecs @ ((vecs.T @ g) / np.maximum(evals, cut))
+    else:
+        keep = evals > cut
+        d = -vecs[:, keep] @ ((vecs[:, keep].T @ g) / evals[keep])
+    if not float(g @ d) < 0.0:
+        d = -g
+    return d
+
+
+class GradientDescentProposal(Proposal):
+    """lambda' = lambda - t g_hat, with t found by backtracking from `growth` times the
+    last successful step (sufficient decrease F(lambda') <= F(lambda) - (t/2) ||g||^2)."""
+
+    def __init__(self, t0: float = 1.0, growth: float = 2.0):
+        self.t0, self.growth = t0, growth
+
+    def reset(self, problem, eps):
+        super().reset(problem, eps)
+        self.t = self.t0
+
+    def propose(self, lam, f, g, oracle):
+        found = backtracking(lam, f, -g, -float(g @ g), oracle, t=self.growth * self.t, c1=0.5)
+        if found is None:
+            return None
+        self.t = found[0]
+        return found[1:]
+
+
+class ClippedNewtonProposal(Proposal):
+    """Clipped Newton step: d = -H^+ g_hat with H the exact Kubo-Mori Hessian
+    (problem.hessian), scaled down to ||d||_1 <= radius. No line search: the safeguard
+    alone decides. H can be singular (for the QUBO encodings, F_b is constant
+    along lambda_1 = ... = lambda_n), hence the pseudo-inverse with relative cutoff `rcond`.
+    The Hessian is taken at the current iterate and is not counted as an evaluation;
+    n_hessians counts them."""
+
+    def __init__(self, radius: float = 1.0, rcond: float = 1e-10):
+        self.radius, self.rcond = radius, rcond
+
+    def reset(self, problem, eps):
+        super().reset(problem, eps)
+        self.n_hessians = 0
+
+    def propose(self, lam, f, g, oracle):
+        self.n_hessians += 1
+        d = newton_direction(self.problem.hessian(lam), g, self.rcond)
+        size = float(np.abs(d).sum())
+        if size > self.radius:
+            d *= self.radius / size
+        x = lam + d
+        return (x, *oracle(x))
+
+
+class NewtonProposal(Proposal):
+    """Damped Newton step: d = -H^{-1} g_hat with H the exact Kubo-Mori Hessian, its
+    eigenvalues floored at rcond * the largest (a truncating pseudo-inverse would ignore the
+    nearly flat direction towards a certificate of infeasibility for thresholds just above
+    the optimum, and stall there). Step length by Armijo backtracking from t = 1 (unlike
+    ClippedNewtonProposal, no radius cap). The Hessian is not counted as a Gibbs-dual
+    evaluation; n_hessians counts them."""
+
+    def __init__(self, rcond: float = 1e-10, c1: float = 1e-4):
+        self.rcond, self.c1 = rcond, c1
+
+    def reset(self, problem, eps):
+        super().reset(problem, eps)
+        self.n_hessians = 0
+
+    def propose(self, lam, f, g, oracle):
+        self.n_hessians += 1
+        d = newton_direction(self.problem.hessian(lam), g, self.rcond, floor=True)
+        found = backtracking(lam, f, d, float(g @ d), oracle, t=1.0, c1=self.c1)
+        return None if found is None else found[1:]
+
+
+class NesterovProposal(Proposal):
+    """Nesterov's accelerated gradient: from the extrapolated point
+    y = lambda + k/(k+3) (lambda - lambda_prev), a gradient step y - t grad F(y) with t found
+    by backtracking (sufficient decrease from y, step grown by `growth` each time). If the
+    result does not decrease F_hat below its value at lambda, the momentum is reset
+    (adaptive restart) and a plain gradient step from lambda is proposed instead."""
+
+    def __init__(self, t0: float = 1.0, growth: float = 2.0):
+        self.t0, self.growth = t0, growth
+
+    def reset(self, problem, eps):
+        super().reset(problem, eps)
+        self.t, self.k, self.prev, self._k_next = self.t0, 0, None, 0
+
+    def propose(self, lam, f, g, oracle):
+        lam = np.asarray(lam, dtype=np.float64)
+        if self.prev is not None and self.k > 0:
+            y = lam + self.k / (self.k + 3.0) * (lam - self.prev)
+            fy, gy = oracle(y)
+            found = backtracking(y, fy, -gy, -float(gy @ gy), oracle, t=self.growth * self.t, c1=0.5)
+            if found is not None and found[2] <= f:
+                self.t, self._k_next = found[0], self.k + 1
+                return found[1:]
+        found = backtracking(lam, f, -g, -float(g @ g), oracle, t=self.growth * self.t, c1=0.5)
+        if found is None:
+            return None
+        self.t, self._k_next = found[0], 1
+        return found[1:]
+
+    def accepted(self, lam, g, lam_new, g_new):
+        self.prev, self.k = np.array(lam, dtype=np.float64), self._k_next
 
 
 class ScipyLBFGSProposal(Proposal):
-    """L-BFGS proposal rule delegating the quasi-Newton direction and line
-    search to `scipy.optimize.minimize(..., method="L-BFGS-B")`.
+    """The proposal rule of the experiments: one complete SciPy L-BFGS-B run
+    (memory 10) from the current iterate, stopped once ||g||_inf <= gtol_factor * eps
+    (just below the safeguard's threshold 15 eps / 16) or after maxiter iterations. Its
+    endpoint is the candidate. Every point SciPy evaluates goes through the oracle; the
+    starting point and the endpoint are not evaluated twice. n_updates = L-BFGS
+    iterations; `iterates` keeps the L-BFGS iterates of the current query (for plots).
+    Returns None if the run did not decrease F_hat."""
 
-    Each `propose()` call runs one bounded scipy L-BFGS-B local search from
-    the current certified iterate (`lam`), capped at `maxiter`/`maxfun`
-    inner steps and stopped once the gradient's inf-norm is at most `gtol`,
-    and offers the point it returns as a single candidate for the wrapper's
-    acceptance test. Every point scipy evaluates goes through `evaluate`, so
-    all of them are counted in `n_gibbs` and infeasibility is still detected
-    mid-search; neither scipy's starting point (already evaluated by the
-    wrapper) nor the returned point is evaluated a second time. Set `gtol` a little below the
-    wrapper's stopping threshold (15*eps/16) and `ftol=0` to let one call run
-    to the wrapper's accuracy with its curvature memory intact.
+    def __init__(self, memory: int = 10, gtol_factor: float = 0.9, maxiter: int = 50000,
+                 maxfun: int = 500000):
+        self.memory, self.gtol_factor = memory, gtol_factor
+        self.maxiter, self.maxfun = maxiter, maxfun
 
-    Requires scipy.
-    """
+    def reset(self, problem, eps):
+        super().reset(problem, eps)
+        self.iterates = []
 
-    def __init__(self, maxiter=20, maxfun=50, ftol=0.0, gtol=0.0, maxcor=10):
-        self.maxiter = maxiter
-        self.maxfun = maxfun
-        self.ftol = ftol
-        self.gtol = gtol
-        self.maxcor = maxcor
-        self._stalled = False
-
-    def reset(self):
-        self._stalled = False
-
-    def can_propose(self):
-        return not self._stalled
-
-    def propose(self, lam, f, g, evaluate):
-        from collections import OrderedDict
+    def propose(self, lam, f, g, oracle):
         from scipy.optimize import minimize
 
-        # recent evaluations keyed by the exact point, seeded with the iterate the
-        # wrapper has already evaluated (scipy always starts by evaluating x0)
-        recent = OrderedDict([(np.asarray(lam, dtype=np.float64).tobytes(), (f, g))])
+        seen = OrderedDict([(np.asarray(lam, dtype=np.float64).tobytes(), (f, g))])
 
         def fun(x):
-            hit = recent.get(x.tobytes())
-            if hit is not None:
-                return hit
-            fx, gx = evaluate(x)
-            recent[x.tobytes()] = (fx, gx)
-            if len(recent) > 8:
-                recent.popitem(last=False)
-            return fx, gx
+            key = x.tobytes()
+            if key not in seen:
+                seen[key] = oracle(x)
+                if len(seen) > 8:
+                    seen.popitem(last=False)
+            return seen[key]
 
-        result = minimize(
-            fun,
-            lam,
-            jac=True,
-            method="L-BFGS-B",
-            options={
-                "maxiter": self.maxiter,
-                "maxfun": self.maxfun,
-                "ftol": self.ftol,
-                "gtol": self.gtol,
-                "maxcor": self.maxcor,
-            },
-        )
-        lam_new = np.asarray(result.x, dtype=np.float64)
-        cached = recent.get(lam_new.tobytes())
-        f_new, g_new = cached if cached is not None else evaluate(lam_new)
-        if not f_new < f:
-            self._stalled = True
-        return lam_new, f_new, g_new
+        self.n_updates = 0
 
+        def count(xk, *_):
+            self.n_updates += 1
+            self.iterates.append(np.array(xk, dtype=np.float64))
 
-class NoProposal(Proposal):
-    """No-op proposal rule ("plain Hamiltonian Updates", propose=False):
-    can_propose() is always False, so the wrapper never calls
-    propose/on_accept/on_reject for this object and every iteration goes
-    straight to the fallback step."""
-
-    def can_propose(self):
-        return False
-
-    def propose(self, lam, f, g, evaluate):
-        raise NotImplementedError(
-            "NoProposal.can_propose() is False; the wrapper must never "
-            "call propose() on it"
-        )
+        res = minimize(fun, lam, jac=True, method="L-BFGS-B", callback=count,
+                       options={"maxcor": self.memory, "gtol": self.gtol_factor * self.eps,
+                                "ftol": 0.0, "maxiter": self.maxiter, "maxfun": self.maxfun})
+        x = np.asarray(res.x, dtype=np.float64)
+        fx, gx = fun(x)
+        return (x, fx, gx) if fx < f else None

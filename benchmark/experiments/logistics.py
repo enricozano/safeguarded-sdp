@@ -32,7 +32,6 @@ import numpy as np
 
 import common
 import solvers
-from diag_dual import DiagSDPDual
 from qubo_sdp import convert, convert_back, get_const
 
 DATA_DIR = os.path.join(common.DATA, "logistics")
@@ -85,15 +84,8 @@ def searches(args):
                                  "penalty": penalty},
                     "path": path, "optimum": opt.get(size, float("nan")),
                     "hu_impl": args.hu_impl, "hu_b": args.hu_b,
-                    "cost": os.path.getsize(path) * (eps ** -1.6 if not safeguarded else 0.05 * eps ** -0.35),
                 })
     return out
-
-
-def prepare(specs):
-    """Parse every instance once before parallel runs (hpc/runner.py)."""
-    for path in sorted({s["path"] for s in specs}):
-        load_qubo(path)
 
 
 def run_search(spec, log=None):
@@ -107,10 +99,8 @@ def run_search(spec, log=None):
         lo, hi, records = solvers.binary_search(
             lambda mu: solvers.hu(C, mu, eps, impl=spec["hu_impl"], **kwargs), -1.0, 1.0, eps, log=log)
     else:
-        kappa, S = solvers.uniform_diagonal_constants(C)
         lo, hi, records, (extra["cert_lo"], extra["cert_hi"]) = solvers.calibrated_search(
-            lambda mu, eta: solvers.safeguarded_lbfgs(DiagSDPDual(C, mu), eta),
-            eps, kappa, S, log=log)
+            C, eps, log=log, solver=spec["solver"])
 
     opt = spec["optimum"]
     lb = convert_back(N * hi, info)

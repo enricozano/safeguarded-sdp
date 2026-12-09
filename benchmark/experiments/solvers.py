@@ -1,16 +1,17 @@
 """
-The solvers compared in the paper, each as one feasibility query, and the binary
-searches that turn feasibility queries into the optimum of an SDP.
+The solvers compared in the paper, each as one feasibility query, and the searches that
+turn feasibility queries into the optimum of an SDP.
 
-    safeguarded_lbfgs(problem, eta)  safeguarded wrapper + L-BFGS proposal
-    hu(C, mu, eps)                   Hamiltonian Updates (vendored, unmodified)
-    calibrated_search(...)           calibrated binary search (safeguarded solver):
-                                     certified interval of width eps for the optimum
-    binary_search(...)               bisection until the bracket is narrower than a
-                                     width; with width = tolerance = eps it is Henze
-                                     et al.'s protocol (HU)
+    safeguarded_lbfgs(problem, eta)   the safeguarded algorithm with the SciPy L-BFGS-B proposal
+    calibrated_search(C, eps)         the calibrated binary search for the uniform-diagonal QUBO SDPs
+    hu(C, mu, eps)                    Hamiltonian Updates (vendored, unmodified)
+    binary_search(...)                plain bisection: Henze et al.'s protocol for HU
 
-Every query returns a record (dict) with its verdict and its cost in oracle calls.
+The searches themselves are in safeguarded_sdp/search.py; this module only adds the CSV
+records and the printed lines.
+
+Every query returns a record (dict) with its verdict and its cost in Gibbs-dual
+evaluations (n_oracle).
 """
 from __future__ import annotations
 
@@ -19,50 +20,106 @@ import importlib
 import io
 import os
 import sys
-import time
+
+import numpy as np
+
+from safeguarded_sdp import search
+from safeguarded_sdp.calibration import kappa_sens_qubo, s_obj
+from safeguarded_sdp.encoding import UniformDiagonalDual
+from safeguarded_sdp.proposals import (ClippedNewtonProposal, GradientDescentProposal,
+                                       NesterovProposal, NewtonProposal, ScipyLBFGSProposal)
+from safeguarded_sdp.qubo import require_zero_diagonal
+from safeguarded_sdp.safeguard import decide_feasibility
 
 BENCHMARK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(os.path.dirname(BENCHMARK), "safeguarded_sdp"))
 
-import numpy as np  # noqa: E402
-
-from proposals import ScipyLBFGSProposal  # noqa: E402
-from reduction import calibrate, kappa_sens_uniform_diagonal, s_obj  # noqa: E402
-from wrapper import decide_feasibility  # noqa: E402
-
-# safeguarded L-BFGS: the safeguarded wrapper with the scipy L-BFGS-B proposal (ScipyLBFGSProposal)
-SAFEGUARDED_SOLVERS = ("lbfgs_scipy",)
-
-_VERDICT = {"eps_feasible": "feasible", "infeasible_certificate": "infeasible"}
+# safeguarded solvers: name -> proposal rule. lbfgs_scipy is the rule of the paper's
+# experiments; the others are compared with it, and with HU, on the same instances.
+PROPOSAL_RULES = {"lbfgs_scipy": ScipyLBFGSProposal, "newton": NewtonProposal,
+                  "nesterov": NesterovProposal, "gd": GradientDescentProposal,
+                  "clipped_newton": ClippedNewtonProposal}
+SAFEGUARDED_SOLVERS = tuple(PROPOSAL_RULES)
+MAX_STEPS = 1_000_000  # safety net per query (a query reaching it has no verdict); the slow
+                       # first-order rules can need more than 50000 steps at the smallest eta
 
 
-def safeguarded_lbfgs(problem, eps, mem=10, max_iter=50000):
-    """One feasibility query at residual tolerance eps: returns an eps-feasible Gibbs state
-    or a certificate of infeasibility. `problem` is a Gibbs dual
-    (safeguarded_sdp.gibbs_dual.GibbsDualObjective or experiments/diag_dual.py)."""
-    # one propose() = one L-BFGS-B run down to (a hair under) the wrapper's stopping
-    # threshold 15*eps/16, keeping its curvature memory for the whole run
-    proposal = ScipyLBFGSProposal(maxiter=max_iter, maxfun=10 * max_iter, ftol=0.0,
-                                  gtol=0.9 * eps, maxcor=mem)
-    r = decide_feasibility(problem, eps, proposal, max_iter=max_iter)
+# ----------------------------------------------------------------------------- safeguarded
+
+def record(r) -> dict:
+    """CSV record of one query result: a safeguard.FeasibilityResult or an HU dict."""
+    if isinstance(r, dict):
+        return dict(r)
     return {
-        "feasible": bool(r["feasible"]),
-        "verdict": _VERDICT.get(r["reason"], "maxiter"),
-        "reason": r["reason"],
-        "n_oracle": int(r["n_gibbs"]), "n_iter": int(r["n_iter"]),
-        "n_prop_attempts": int(r["n_prop_attempts"]),
-        "n_prop_accepted": int(r["n_prop_accepted"]),
-        "n_fallback": int(r["n_fallback"]),
-        "f_min": float(r["f_min"]), "grad_inf": float(r["grad_inf"]),
-        "U_final": float(r["U_final"]), "ham_op_norm": float(r["ham_op_norm"]),
+        "feasible": r.feasible, "verdict": r.verdict or "uncertified", "reason": r.reason,
+        "n_oracle": r.n_evals, "n_iter": r.n_proposals + r.n_hu, "n_updates": r.n_updates,
+        "n_prop_attempts": r.n_proposals, "n_prop_accepted": r.n_accepted,
+        "n_fallback": r.n_hu, "n_hessians": getattr(r, "n_hessians", 0), "grad_inf": r.grad_inf, "U_final": r.U,
+        "lam_l1": float(np.abs(r.lam).sum()),
     }
+
+
+def safeguarded_query(problem, eta, solver="lbfgs_scipy"):
+    """One feasibility query at tolerance eta: the safeguarded algorithm with the proposal rule
+    `solver` (a fresh rule per query). Hessians used by the Newton rules are not counted as
+    Gibbs-dual evaluations; they are recorded as n_hessians."""
+    rule = PROPOSAL_RULES[solver]()
+    r = decide_feasibility(problem, eta, rule, max_steps=MAX_STEPS)
+    r.n_hessians = getattr(rule, "n_hessians", 0)
+    return r
+
+
+def safeguarded_lbfgs(problem, eta):
+    """One feasibility query at tolerance eta: safeguarded algorithm + SciPy L-BFGS-B proposal."""
+    return safeguarded_query(problem, eta, "lbfgs_scipy")
+
+
+def records(queries, query_eps=None) -> list[dict]:
+    """CSV rows of a list of search.Query."""
+    rows = []
+    for i, q in enumerate(queries, 1):
+        row = {**record(q.result), "q": i, "phase": q.phase, "mu": q.mu, "lo_before": q.lo,
+               "hi_before": q.hi, "wall_s": round(q.wall_s, 4)}
+        if query_eps is not None:
+            row["query_eps"] = query_eps
+        rows.append(row)
+    return rows
+
+
+def logger(log):
+    """search.Query -> one printed line."""
+    if log is None:
+        return None
+    count = [0]
+
+    def line(q):
+        count[0] += 1
+        r = record(q.result)
+        log(f"  q{count[0]:>2} {q.phase:7s} mu={q.mu:+.6f} {r.get('verdict', ''):10s} "
+            f"oracle={r.get('n_oracle', '')!s:>7} {q.wall_s:8.2f}s")
+    return line
+
+
+def calibrated_search(C, eps, log=None, solver="lbfgs_scipy"):
+    """Calibrated binary search for the QUBO relaxation, every query decided by the safeguarded
+    algorithm with proposal rule `solver` on the direct encoding (zero-diagonal C, so no slack
+    qubit is needed: see safeguarded_sdp/qubo.py). Returns (lo, hi, records, (cert_lo, cert_hi))."""
+    C = require_zero_diagonal(C)
+    res = search.calibrated_search(lambda mu, eta: safeguarded_query(UniformDiagonalDual(C, mu), eta, solver),
+                                   eps, kappa_sens_qubo(C), s_obj(1.0, np.linalg.norm(C, 2)),
+                                   log=logger(log), initial_query=False)
+    return res.lo, res.hi, records(res.queries, res.eta), res.interval
+
+
+def binary_search(query, lo, hi, width, log=None):
+    """Plain bisection to `width` (Henze et al.'s protocol for HU). Returns (lo, hi, records)."""
+    lo, hi, queries, _ = search.bisect(query, lo, hi, width, log=logger(log))
+    return lo, hi, records(queries)
 
 
 # ----------------------------------------------------------------------------- HU
 
 HU_DIRS = {"henze": os.path.join(BENCHMARK, "third_party", "hu_henze"),        # Henze et al.
            "ostermann": os.path.join(BENCHMARK, "third_party", "hu_ostermann")}  # Ostermann et al.
-HU_BETA = {"henze": 0.5, "ostermann": 0.4}      # their built-in momentum parameters
 _hu_loaded: dict = {}
 
 
@@ -86,76 +143,24 @@ def hu(C, mu, eps, impl="henze", **kwargs):
         except Exception as exc:                                 # raised when HU hits T_max
             if "maximum number of iterations" not in str(exc):
                 raise
-            return {"feasible": False, "verdict": "maxiter", "reason": "hu_T_max"}
+            return {"feasible": False, "verdict": "uncertified", "reason": "hu_T_max"}
     overshoots = int(logs.get("overshot_c", 0)) + int(logs.get("overshot_d", 0))
     return {
         "feasible": bool(accepted),
         "verdict": "feasible" if accepted else "infeasible",
         "reason": "hu_eps_feasible" if accepted else "hu_free_energy_positive",
-        "n_oracle": int(t) + overshoots, "n_iter": int(t), "hu_overshoots": overshoots,
+        "n_oracle": int(t) + overshoots, "n_iter": int(t), "n_updates": int(t),
+        "hu_overshoots": overshoots,
     }
 
 
-# ----------------------------------------------------------------------------- search
-
-def uniform_diagonal_constants(C):
-    """(kappa_sens, S_obj) of the normalised uniform-diagonal SDP max Tr(C rho),
-    rho_ii = 1/N: kappa_sens <= N if every C_ii >= 0, else 2N."""
-    kappa = kappa_sens_uniform_diagonal(C.shape[0], cii_nonneg=bool(np.all(np.diag(C) >= 0)))
-    return kappa, s_obj(1.0, float(np.linalg.norm(C, 2)))
-
-
-def calibrated_search(query, eps, kappa_sens, S_obj=1.0, log=None):
-    """Calibrated binary search for a normalised maximisation threshold on [-1, 1].
-
-    Bracket width w = eps / (2 S_obj); every query at tolerance
-    eta = eps / (2 S_obj (kappa_sens + 2)). `query(mu, eta)` returns a record. Returns
-    (lo, hi, records, (cert_lo, cert_hi)): the optimum lies in the certified interval
-    [S_obj (lo - (kappa_sens + 2) eta), S_obj hi], of width at most eps."""
-    w, eta = calibrate(eps, kappa_sens, S_obj)
-
-    def query_eta(mu):
-        rec = query(mu, eta)
-        rec["query_eps"] = eta
-        return rec
-
-    lo, hi, records = binary_search(query_eta, -1.0, 1.0, w, feasible_moves="lo", log=log)
-    return lo, hi, records, (S_obj * (lo - (kappa_sens + 2.0) * eta), S_obj * hi)
-
-
-def binary_search(query, lo, hi, eps, feasible_moves="lo", log=None, records=None):
-    """Bisection on [lo, hi] until hi - lo <= eps. `query(mu)` returns a record.
-
-    feasible_moves='lo': maximisation threshold (a feasible mu raises the lower end);
-    feasible_moves='hi': minimisation threshold (a feasible mu lowers the upper end).
-    Returns (lo, hi, records), one record per query, with mu and timing added; new
-    records are appended to `records` if given."""
-    records = [] if records is None else records
-    while hi - lo > eps:
-        mu = 0.5 * (lo + hi)
-        records.append(timed_query(query, mu, lo, hi, "bisect", log, len(records) + 1))
-        if records[-1]["feasible"] == (feasible_moves == "lo"):
-            lo = mu
-        else:
-            hi = mu
-    return lo, hi, records
-
-
-def timed_query(query, mu, lo, hi, phase, log, q):
-    t0 = time.perf_counter()
-    rec = query(mu)
-    rec.update(q=q, phase=phase, mu=mu, lo_before=lo, hi_before=hi,
-               wall_s=round(time.perf_counter() - t0, 4))
-    if log is not None:
-        log(f"  q{q:>2} {phase:6s} mu={mu:+.6f} {rec['verdict']:10s} "
-            f"oracle={rec.get('n_oracle', '')!s:>7} {rec['wall_s']:8.2f}s")
-    return rec
-
+# ----------------------------------------------------------------------------- summary
 
 def totals(records):
-    """Summary columns of one binary search from its query records."""
+    """Summary columns of one search from its query records."""
     s = {k: sum(int(r.get(k) or 0) for r in records)
-         for k in ("n_oracle", "n_iter", "n_prop_attempts", "n_prop_accepted", "n_fallback")}
+         for k in ("n_oracle", "n_iter", "n_updates", "n_prop_attempts", "n_prop_accepted",
+                   "n_fallback", "n_hessians")}
     s["n_queries"] = len(records)
     s["n_uncertified_queries"] = sum(r["verdict"] not in ("feasible", "infeasible") for r in records)
     return s

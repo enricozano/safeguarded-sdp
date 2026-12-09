@@ -1,7 +1,7 @@
 NOTICE -- third-party code and data in this repository
 =======================================================
 
-Original code: safeguarded_sdp/ and benchmark/ (except the files listed below),
+Original code: safeguarded_sdp/, benchmark/, notebooks/ and tests/ (except the files listed below),
 licensed under the MIT License (see LICENSE). The files listed below keep their own
 licences.
 
@@ -27,7 +27,7 @@ licences.
    convert / convert_back / get_const are numerically verbatim from hu_sdp/src/
    cost_matrices.py of the same Ostermann et al. repository. BSD-3-Clause (item 1).
 
-4. Synthetic instance generator              -> benchmark/experiments/synthetic.py
+4. Synthetic instance generator              -> safeguarded_sdp/qubo.py (synthetic_cost_matrix)
    Seeded re-implementation of gen_C_til from item 1; same distribution.
 
 5. Logistics instances and reference results -> benchmark/data/logistics/
@@ -37,9 +37,10 @@ licences.
    MIT-licensed per that repository's README.
 
 6. Portfolio returns                         -> benchmark/data/portfolio/
-   Daily adjusted returns of liquid US large caps, 2018-2024, downloaded once from
-   Yahoo Finance via the yfinance package. Included only so the benchmark runs
-   offline; subject to Yahoo's terms of use.
+   Daily adjusted returns of liquid US large caps, 2018-2024, from Yahoo Finance via
+   the yfinance package. NOT redistributed here (Yahoo's terms of use); only the
+   download script download_returns.py (original code, MIT) and the SHA-256 checksum
+   of the copy used for the paper are included.
 
 The vendored code is not endorsed by, and does not imply endorsement from, its
 original authors. The BSD-3-Clause licence requires that its copyright notice and

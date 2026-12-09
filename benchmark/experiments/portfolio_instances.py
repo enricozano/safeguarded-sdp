@@ -14,6 +14,7 @@ variables phi, rho, t, eta.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import numpy as np
 import pandas as pd
 
@@ -70,6 +71,11 @@ def make_instance_from_returns(returns: pd.DataFrame, *, n: int, seed: int,
 
 def load_returns_csv(path: str) -> pd.DataFrame:
     """Read the returns matrix (dates x tickers)."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"{path} not found. It is not redistributed (Yahoo Finance terms); build it with\n"
+            "    pip install yfinance\n"
+            "    python benchmark/data/portfolio/download_returns.py")
     return pd.read_csv(path, index_col=0, parse_dates=True)
 
 

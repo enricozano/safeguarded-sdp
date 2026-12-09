@@ -2,3 +2,8 @@ __pycache__/
 venv/
 benchmark/logs/
 benchmark/data/logistics/cache/
+benchmark/data/portfolio/returns_liquid_us.csv
+.pytest_cache/
+.ipynb_checkpoints/
+*.egg-info/
+build/
